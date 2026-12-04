@@ -92,10 +92,94 @@ function DashboardLogin({ message, onLogin }) {
   );
 }
 
+// Shown only while a stored session is being verified. It stays invisible for
+// the first 150 ms, so a fast check never flashes anything, and it contains no
+// part of the dashboard, so a signed-out visitor never glimpses the workspace.
+function AuthSplash() {
+  const [visible, setVisible] = React.useState(false);
+  React.useEffect(() => {
+    const timer = setTimeout(() => setVisible(true), 150);
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    <div className={"auth-splash" + (visible ? " is-visible" : "")} role="status" aria-live="polite">
+      <img src={GLONDIA_ICON} alt="" />
+      <span>Checking your session…</span>
+    </div>
+  );
+}
+
+// The CRM workspace is large, so it ships as its own bundle
+// (scripts/build-admin-dashboard.mjs). It is fetched in the background once
+// the admin is signed in, or immediately when the CRM view is opened.
+const CRM_BUNDLE_URL = "/dashboard-assets/dist/crm.bundle.js";
+let crmBundlePromise = null;
+
+function loadCrmBundle() {
+  if (window.CRMWorkspace) return Promise.resolve();
+  if (!crmBundlePromise) {
+    crmBundlePromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = CRM_BUNDLE_URL;
+      script.async = true;
+      script.onload = () => {
+        if (window.CRMWorkspace) {
+          resolve();
+        } else {
+          crmBundlePromise = null;
+          reject(new Error("The CRM workspace bundle did not register."));
+        }
+      };
+      script.onerror = () => {
+        crmBundlePromise = null;
+        script.remove();
+        reject(new Error("Could not load the CRM workspace."));
+      };
+      document.body.appendChild(script);
+    });
+  }
+  return crmBundlePromise;
+}
+
+function useCrmBundle({ needed, prefetch }) {
+  const [state, setState] = React.useState(() => (window.CRMWorkspace ? "ready" : "idle"));
+  const prefetchTried = React.useRef(false);
+
+  // Opening the CRM view loads the bundle; each new visit retries after a failure.
+  React.useEffect(() => {
+    if (!needed || window.CRMWorkspace) return undefined;
+    let cancelled = false;
+    setState("loading");
+    loadCrmBundle()
+      .then(() => { if (!cancelled) setState("ready"); })
+      .catch(() => { if (!cancelled) setState("error"); });
+    return () => { cancelled = true; };
+  }, [needed]);
+
+  // One background prefetch when the browser is idle, so it never competes
+  // with first paint and the CRM opens instantly later.
+  React.useEffect(() => {
+    if (!prefetch || needed || prefetchTried.current || window.CRMWorkspace) return undefined;
+    prefetchTried.current = true;
+    const idle = window.requestIdleCallback || ((cb) => setTimeout(cb, 1500));
+    const cancelIdle = window.cancelIdleCallback || clearTimeout;
+    const handle = idle(() => {
+      loadCrmBundle().then(() => setState("ready")).catch(() => {});
+    });
+    return () => cancelIdle(handle);
+  }, [prefetch, needed]);
+
+  return state;
+}
+
 function App() {
   const [tweaks, setTweak] = window.useTweaks ? window.useTweaks(TWEAK_DEFAULTS) : [TWEAK_DEFAULTS, () => {}];
-  const [authState, setAuthState] = React.useState("checking");
-  const [authMessage, setAuthMessage] = React.useState("");
+  // Decide the first screen synchronously, before anything is drawn: with no
+  // stored admin session go straight to sign-in; otherwise verify it while
+  // showing only the neutral splash (never the dashboard shell).
+  const hasStoredSession = React.useMemo(() => window.HEYA_API.hasAdminToken(), []);
+  const [authState, setAuthState] = React.useState(hasStoredSession ? "checking" : "login");
+  const [authMessage, setAuthMessage] = React.useState(hasStoredSession ? "" : "Admin sign-in required.");
   const [view, setView] = React.useState(() => sessionStorage.getItem("glondia_view") || "dashboard");
   const [settings, setSettings] = React.useState(null);
   const [loading, setLoading] = React.useState(true);
@@ -112,6 +196,10 @@ function App() {
   const [messageModalOpen, setMessageModalOpen] = React.useState(false);
   const [overview, setOverview] = React.useState(null);
   const [crmTab, setCrmTab] = React.useState(() => sessionStorage.getItem("glondia_crm_tab") || "overview");
+  const crmBundleState = useCrmBundle({
+    needed: authState === "authenticated" && view === "crm",
+    prefetch: authState === "authenticated",
+  });
 
   React.useEffect(() => { sessionStorage.setItem("glondia_view", view); }, [view]);
   React.useEffect(() => { sessionStorage.setItem("glondia_sidebar_layer", sidebarLayer); }, [sidebarLayer]);
@@ -128,7 +216,6 @@ function App() {
     setAuthMessage("");
     try {
       await window.HEYA_API.requireAdminSession();
-      setAuthState("authenticated");
     } catch (err) {
       setAuthState("login");
       setAuthMessage(err.message || "Admin sign-in required.");
@@ -158,10 +245,16 @@ function App() {
       setMessages(messagesResult.value.messages || []);
       setMessageSummary(messagesResult.value.summary || DEFAULT_MESSAGE_SUMMARY);
     }
+    // Reveal the dashboard only now, so the shell and its data appear together
+    // (React batches these updates into a single render).
+    setAuthState("authenticated");
     setLoading(false);
   }, []);
 
-  React.useEffect(() => { loadInitialData(); }, [loadInitialData]);
+  React.useEffect(() => {
+    // Nothing to verify without a stored session: sign-in is already showing.
+    if (hasStoredSession) loadInitialData();
+  }, [hasStoredSession, loadInitialData]);
 
   React.useEffect(() => {
     if (!settings) return;
@@ -286,6 +379,9 @@ function App() {
   if (authState === "login") {
     return <DashboardLogin message={authMessage} onLogin={loadInitialData} />;
   }
+  if (authState !== "authenticated") {
+    return <AuthSplash />;
+  }
 
   let body;
   if (loading) {
@@ -363,7 +459,15 @@ function App() {
               onTabChange={setCrmTab}
             />
           )
-          : <div className="page"><div className="card" style={{ padding: 28 }}>CRM workspace is not loaded.</div></div>;
+          : (
+            <div className="page">
+              <div className="card" style={{ padding: 28 }} role={crmBundleState === "error" ? "alert" : "status"}>
+                {crmBundleState === "error"
+                  ? "Could not load the CRM workspace. Check your connection and open CRM again."
+                  : "Loading CRM workspace..."}
+              </div>
+            </div>
+          );
         break;
       case "activity":
         body = <ActivityView />;

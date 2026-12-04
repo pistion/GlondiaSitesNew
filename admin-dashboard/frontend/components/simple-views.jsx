@@ -1299,11 +1299,12 @@ function AdminRelationshipView({ section, title, subtitle, tabs }) {
   const tab = tabs.find((item) => item.id === activeTab) || tabs[0];
   const rows = data ? tab.rows(data) : [];
   const columns = [
-    { key: "name", label: tab.primaryLabel || "Record", render: (row) => row.name || row.label || row.hostname || row.serviceName || row.action || row.eventType || row.id || "—" },
-    { key: "owner", label: "Client / UID", render: (row) => row.clientId || row.createdByUserId || row.userId || row.organizationId || row.actorUserId || "—" },
-    { key: "status", label: "Status", render: (row) => <StatusBadge status={row.status || row.accountStatus || row.accessStatus || row.paymentStatus || "recorded"} /> },
-    { key: "detail", label: tab.detailLabel || "Details", render: (row) => tab.detail(row) },
-    { key: "updatedAt", label: "Updated", render: (row) => <FmtDate value={row.updatedAt || row.createdAt} /> },
+    // DataTable calls render(cellValue, row); these columns read the whole row.
+    { key: "name", label: tab.primaryLabel || "Record", render: (_value, row) => row.name || row.label || row.hostname || row.serviceName || row.action || row.eventType || row.id || "—" },
+    { key: "owner", label: "Client / UID", render: (_value, row) => row.clientId || row.createdByUserId || row.userId || row.organizationId || row.actorUserId || "—" },
+    { key: "status", label: "Status", render: (_value, row) => <StatusBadge status={row.status || row.accountStatus || row.accessStatus || row.paymentStatus || "recorded"} /> },
+    { key: "detail", label: tab.detailLabel || "Details", render: (_value, row) => tab.detail(row) },
+    { key: "updatedAt", label: "Updated", render: (_value, row) => <FmtDate value={row.updatedAt || row.createdAt} /> },
   ];
   return (
     <AdminPage title={title} subtitle={subtitle}>

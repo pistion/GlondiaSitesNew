@@ -1,6 +1,7 @@
 import './config/env.js';
 
 import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { createServer as createHttpServer } from 'node:http';
 import { extname, join, resolve } from 'node:path';
 import express from 'express';
@@ -360,8 +361,43 @@ if (existsSync(adminDashDir)) {
   }));
   // Admin shell. Keep /dashboard as a backwards-compatible alias while using
   // /admin as the discoverable entry point from the signed-in application.
-  app.get(['/admin', '/admin/*', '/dashboard', '/dashboard/*'], (req, res) => {
+  // Scripts are precompiled into dist/ by scripts/build-admin-dashboard.mjs and
+  // served from this origin; only Google Fonts and Font Awesome (CSS + fonts)
+  // come from CDNs. This replaces helmet's app-wide policy for this route only.
+  const adminCsp = [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "object-src 'none'",
+    "frame-ancestors 'self'",
+    "img-src 'self' data: blob: https:",
+    "font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com",
+    "script-src 'self'",
+    `connect-src 'self' https:${isProd ? '' : ' ws: wss:'}`,
+  ].join('; ');
+
+  // Build the admin bundles if they are missing; in development, also rebuild
+  // whenever a source file changed, so editing the .jsx files still just works.
+  let adminBuild = null;
+  const ensureAdminBuilt = () => {
+    if (isProd && existsSync(join(adminDashDir, 'dist', 'admin.bundle.js'))) return Promise.resolve();
+    if (!adminBuild) {
+      adminBuild = import(pathToFileURL(join(rootDir, 'scripts', 'build-admin-dashboard.mjs')).href)
+        .then((mod) => mod.ensureAdminDashboardBuilt())
+        .finally(() => { adminBuild = null; });
+    }
+    return adminBuild;
+  };
+
+  app.get(['/admin', '/admin/*', '/dashboard', '/dashboard/*'], async (req, res, next) => {
+    try {
+      await ensureAdminBuilt();
+    } catch (err) {
+      return next(err);
+    }
     res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Content-Security-Policy', adminCsp);
+    res.type('html');
     createReadStream(join(adminDashDir, 'index.html')).pipe(res);
   });
 }

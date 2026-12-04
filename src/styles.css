@@ -71,6 +71,26 @@
 
 html, body, #root { height: 100%; }
 
+/* Session check splash (SessionSplash in App.jsx). Timing is driven from JS;
+   CSS only fades opacity, which the browser composites cheaply. */
+.session-splash {
+  min-height: 100vh;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  background: var(--bg);
+  color: var(--muted, #8a8f88);
+  font-size: 13px;
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+}
+.session-splash.is-visible { opacity: 1; }
+.session-splash img { width: 44px; height: 44px; border-radius: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  .session-splash { transition: none; }
+}
+
 html {
   scrollbar-width: none;
 }

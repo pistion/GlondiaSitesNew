@@ -968,6 +968,41 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 0; }
     linear-gradient(180deg, #f7faf7 0%, #eef5ef 100%);
 }
 
+/* Session check splash: same backdrop as sign-in so switching between them
+   never jumps. Visibility is timed from JS (AuthSplash in app.jsx); CSS only
+   fades opacity, which the browser composites cheaply. */
+.auth-splash {
+  min-height: 100vh;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  color: var(--muted);
+  font-size: 13px;
+  background:
+    linear-gradient(135deg, rgba(23, 138, 63, 0.12), rgba(255, 255, 255, 0) 34%),
+    linear-gradient(180deg, #f7faf7 0%, #eef5ef 100%);
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+}
+
+.auth-splash.is-visible {
+  opacity: 1;
+}
+
+.auth-splash img {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  object-fit: cover;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auth-splash {
+    transition: none;
+  }
+}
+
 .dashboard-login__panel {
   width: min(100%, 920px);
   min-height: 520px;

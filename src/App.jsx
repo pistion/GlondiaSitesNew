@@ -1,5 +1,5 @@
 // App.jsx — main shell, router state, theme/tweaks integration
-import React, { useState as useStateApp, useEffect as useEffectApp } from 'react';
+import React, { useState as useStateApp, useEffect as useEffectApp, useRef as useRefApp } from 'react';
 import { ICN } from './icons';
 import { 
   DashSidebar, 
@@ -38,7 +38,7 @@ import SupportPage from './features/tickets/TicketsPage.jsx';
 import ServiceSandboxPage from './features/sandbox/ServiceSandboxPage.jsx';
 import { isFeatureEnabled } from './app/features.js';
 import { notifyDataChanged } from './api';
-import { isAuthenticated, clearAuthSession, getStoredAuth, storeAuthSession, restoreSession, watchAccessTokenExpiry, AUTH_CHANGED_EVENT, login as authLogin } from './api/auth.js';
+import { isAuthenticated, clearAuthSession, getStoredAuth, storeAuthSession, restoreSession, watchAccessTokenExpiry, AUTH_CHANGED_EVENT, makeSession } from './api/auth.js';
 import { isLiveMode } from './app/config.js';
 import { isViewComingSoon } from './app/features.js';
 import LoginPage from './features/auth/LoginPage.jsx';
@@ -289,18 +289,32 @@ export default function App() {
 }
 
 function ClientDashboardApp() {
+  // Demo mode signs in automatically. Do it before the first render (it is a
+  // synchronous local session) so the first frame is already signed in.
+  useStateApp(() => {
+    if (!isLiveMode() && !isAuthenticated()) storeAuthSession(makeSession({ email: 'dev@glondia.local' }));
+    return null;
+  });
   const [route, setRoute] = useStateApp(() => routeFromAccountPath() || { view: "login" });
   const [t, setTweak] = useTweaks(TWEAK_DEFAULTS);
   const [githubBanner, setGithubBanner] = useStateApp(null);
-  const [authed, setAuthed] = useStateApp(false);
-  const [authReady, setAuthReady] = useStateApp(!isLiveMode());
+  // Auth is resolved before any page is drawn:
+  // - no stored session: signed out immediately (sign-in shows on first frame)
+  // - stored session in live mode: verify with the server first, showing only
+  //   a neutral splash, never the dashboard or the sign-in page meanwhile.
+  const verifyingRef = useRefApp(isLiveMode() && isAuthenticated());
+  const [authed, setAuthed] = useStateApp(() => isAuthenticated());
+  const [authReady, setAuthReady] = useStateApp(() => !verifyingRef.current);
   // Mobile sidebar drawer open/closed (desktop ignores this).
   const [mobileNavOpen, setMobileNavOpen] = useStateApp(false);
 
   useEffectApp(() => {
     const sync = () => {
-      setAuthed(isAuthenticated());
-      setAuthReady(true);
+      const signedIn = isAuthenticated();
+      setAuthed(signedIn);
+      // While the stored session is still being verified, a token refresh must
+      // not reveal the dashboard early; only a sign-out settles it right away.
+      if (!signedIn || !verifyingRef.current) setAuthReady(true);
     };
     window.addEventListener(AUTH_CHANGED_EVENT, sync);
     return () => window.removeEventListener(AUTH_CHANGED_EVENT, sync);
@@ -312,19 +326,22 @@ function ClientDashboardApp() {
   }, []);
 
   useEffectApp(() => {
-    if (!isLiveMode()) return;
+    if (!verifyingRef.current) return undefined;
     let alive = true;
     let retryTimer = null;
     const verify = () => restoreSession({ attempts: 5 })
       .then((user) => {
         if (!alive) return;
-        setAuthed(Boolean(user));
+        verifyingRef.current = false;
+        setAuthed(Boolean(user) && isAuthenticated());
         setAuthReady(true);
       })
       .catch((error) => {
         if (!alive) return;
+        // Server unreachable: keep showing the splash and try again, rather
+        // than flipping between screens. A rejected session (401) resolves
+        // above as signed out and never lands here.
         console.error('[auth] session restore delayed:', error.message);
-        setAuthReady(false);
         retryTimer = window.setTimeout(verify, 2500);
       });
     verify();
@@ -338,28 +355,28 @@ function ClientDashboardApp() {
   }, []);
 
   useEffectApp(() => {
-    if (!authed) return;
+    // Only rewrite the URL for a session the server has confirmed.
+    if (!authed || !authReady) return;
     const user = getStoredAuth().user;
     const expectedClientId = accountClientId(user);
-    if (!expectedClientId) return;
+    if (!expectedClientId) {
+      // Still leave /login and /signup once signed in (render shows the splash).
+      if (route.view === 'login' || route.view === 'signup') navigate({ view: 'overview' }, { user, replace: true });
+      return;
+    }
     const pathClientId = clientIdFromPath();
     if (!pathClientId || pathClientId !== expectedClientId) {
       navigate(route.view === 'login' || route.view === 'signup' ? { view: 'overview' } : route, { user, replace: true });
     }
-  }, [authed, route.view, route.params?.id, route.params?.domain]);
+  }, [authed, authReady, route.view, route.params?.id, route.params?.domain]);
 
   // ── Demo-mode auto-login ────────────────────────────────────────────────────
-  // In local dev (non-live mode) skip the login screen entirely.
-  // Any credentials work in demo mode — this just saves the click.
+  // In local dev (non-live mode) skip the login screen entirely. The demo
+  // session is created before the first render (top of this component); here
+  // we only land on the right page. Preserve a deep-linked route (e.g. a
+  // builder project URL) so refresh resumes where the customer was.
   useEffectApp(() => {
-    if (!isLiveMode() && !isAuthenticated()) {
-      authLogin('dev@glondia.local', 'devpass').then(() => {
-        setAuthed(true);
-        // Preserve a deep-linked route (e.g. a builder project URL) so refresh
-        // resumes where the customer was instead of bouncing to the gallery.
-        navigate(routeFromAccountPath() || { view: 'builder-gallery' }, { replace: true });
-      }).catch(() => {});
-    } else if (!isLiveMode() && isAuthenticated()) {
+    if (!isLiveMode() && isAuthenticated()) {
       navigate(routeFromAccountPath() || { view: 'builder-gallery' }, { replace: true });
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -465,21 +482,25 @@ function ClientDashboardApp() {
     "support",
   ]);
 
-  // Render — in demo/dev mode skip auth gate entirely; real JWT check only in live mode
-  const isAuthBlocked = isLiveMode() && DASHBOARD_VIEWS.has(route.view) && (!authReady || !authed);
+  // Render gate. Until the stored session is verified, show only the splash,
+  // on every route (including /login), so neither the dashboard nor the
+  // sign-in page can flash before the answer is known.
+  const isAuthChecking = !authReady;
+  const isAuthBlocked = isAuthChecking || (isLiveMode() && DASHBOARD_VIEWS.has(route.view) && !authed);
+  // Signed in on /login or /signup: the account-path effect above redirects to
+  // the dashboard; show the splash for that one frame instead of the form.
+  const isAuthRedirecting = authed && (route.view === "login" || route.view === "signup");
 
   const renderView = () => {
-    if (isAuthBlocked) {
-      if (!authReady) return <div className="auth-page"><div className="auth-shell"><main className="auth-card"><div className="auth-card-body">Restoring your secure session…</div></main></div></div>;
-      return <LoginPage navigate={navigate} />;
-    }
+    if (isAuthChecking || isAuthRedirecting) return <SessionSplash />;
+    if (isAuthBlocked) return <LoginPage navigate={navigate} />;
 
     // Non-MVP surfaces are gated behind Coming Soon instead of broken pages.
     if (isViewComingSoon(route.view)) return <ComingSoon navigate={navigate} />;
 
     switch (route.view) {
-      case "login":             return authed ? (() => { navigate({ view: 'overview' }, { replace: true }); return null; })() : <LoginPage navigate={navigate} />;
-      case "signup":            return authed ? (() => { navigate({ view: 'overview' }, { replace: true }); return null; })() : <SignupPage navigate={navigate} />;
+      case "login":             return <LoginPage navigate={navigate} />;
+      case "signup":            return <SignupPage navigate={navigate} />;
       case "overview":          return <Overview navigate={navigate} />;
       case "project-workspace": return <ProjectWorkspace projectId={route.params?.projectId} initialTab={route.params?.tab || 'overview'} navigate={navigate} />;
       case "hosting-list":      return <HostingList navigate={navigate} />;
@@ -639,6 +660,24 @@ function ClientDashboardApp() {
         <TweakButton onClick={() => navigate({ view: "builder-templates" })}>Builder editor</TweakButton>
       </TweaksPanel>
     </>
+  );
+}
+
+// Shown only while a stored session is verified or a signed-in user is being
+// redirected off /login. Invisible for the first 150 ms, so a fast check never
+// flashes anything; it uses the page background, so whichever screen follows
+// (dashboard or sign-in) replaces it without a jump.
+function SessionSplash() {
+  const [visible, setVisible] = useStateApp(false);
+  useEffectApp(() => {
+    const timer = window.setTimeout(() => setVisible(true), 150);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return (
+    <div className={"session-splash" + (visible ? " is-visible" : "")} role="status" aria-live="polite">
+      <img src="/apple-touch-icon.png" alt="" />
+      <span>Checking your session…</span>
+    </div>
   );
 }
 
